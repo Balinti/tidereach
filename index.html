@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Tidereach</title>
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-XXXXXXXXXXXXXXXX" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  background:#c8e8f0;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100vh;overflow:hidden;touch-action:none;
+  font-family:'Arial Rounded MT Bold',Arial,sans-serif;
+}
+#wrap{
+  position:relative;
+  width:min(420px,100vw);height:min(750px,100svh);
+}
+canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ── CANVAS SETUP ─────────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize() {
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+new ResizeObserver(resize).observe(wrap);
+
+// ── PALETTE ──────────────────────────────────────────────────────────────────
+const COL = {
+  coral:   '#FF6B4A',
+  yellow:  '#FFD166',
+  green:   '#06D6A0',
+  magenta: '#EF476F',
+  blue:    '#118AB2',
+  cream:   '#FEFAE0',
+};
+
+// ── STATE MACHINE ────────────────────────────────────────────────────────────
+const S = {START:0, PLAY:1, OVER:2};
+let gs = S.START;
+
+// ── PERSISTENCE ──────────────────────────────────────────────────────────────
+let hiScore = +localStorage.getItem('tr_hi') || 0;
+let sessions = JSON.parse(localStorage.getItem('tr_sess') || '[]');
+let sessionMedian = 0;
+
+function calcMedian(arr) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a,b)=>a-b);
+  return s[Math.floor(s.length/2)];
+}
+sessionMedian = calcMedian(sessions);
+
+function persistScore(n) {
+  if (n > hiScore) { hiScore = n; localStorage.setItem('tr_hi', n); }
+  sessions.push(n);
+  if (sessions.length > 30) sessions.shift();
+  localStorage.setItem('tr_sess', JSON.stringify(sessions));
+  sessionMedian = calcMedian(sessions);
+}
+
+// ── GAME VARS ────────────────────────────────────────────────────────────────
+let score, combo, shields, shieldRegen;
+let tideY, baseSpeed;
+let armAngle, armLen, armMaxLen, armState, armExtendT, armRetractT;
+let armHit, missActive, droopAngle;
+let comboScale, comboGlow, shieldFlash;
+let shieldBreak, shieldBreakT;
+let freeze, freezeT;
+let desat, desatT;
+let tideAccel, tideAccelT;
+let surgeTimer, surgeWarning, surgeWarnT, surgeFlash;
+let wobbleX, wobbleT;
+let tideRipple, tideRippleT;
+let phaseBanner, phaseBannerT;
+let pbAlert, pbAlertT;
+let armTrail;
+let floats, particles, caustics;
+let floatTimer, nextFloatIn;
+let lastTs;
+
+// death screen
+let deathT, deathScoreDisplay, retryReady;
+let prevPhase;
+
+// ── PHASE / DIFFICULTY ───────────────────────────────────────────────────────
+function getPhase(s) {
+  if (s < 15)  return 1;
+  if (s < 35)  return 2;
+  if (s < 60)  return 3;
+  if (s < 100) return 4;
+  return 5;
+}
+function getArmRPS(s) {
+  const p = getPhase(s);
+  const base = [0, 1.2, 1.8, 2.4, 3.0, 3.0][p];
+  const extra = p === 5 ? (s - 100) * 0.012 : 0;
+  return (base + extra) / 60; // rev/sec → rad/frame needs *2π
+}
+function getFloatInterval(p) {
+  return Math.max(0.7, 2.0 - (p - 1) * 0.28);
+}
+function getMaxFloats(p) {
+  return Math.min(3, p);
+}
+
+// ── INIT ─────────────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0; combo = 0; shields = 3; shieldRegen = 0;
+  tideY = H * 0.82;
+  armAngle = -Math.PI / 2;
+  armMaxLen = Math.min(W, H) * 0.37;
+  armLen = armMaxLen * 0.52;
+  armState = 'rest'; armExtendT = 0; armRetractT = 0;
+  armHit = false; missActive = false; droopAngle = 0;
+  comboScale = 1; comboGlow = 0; shieldFlash = 0;
+  shieldBreak = false; shieldBreakT = 0;
+  freeze = false; freezeT = 0;
+  desat = false; desatT = 0;
+  tideAccel = false; tideAccelT = 0;
+  surgeTimer = 0; surgeWarning = false; surgeWarnT = 0; surgeFlash = 0;
+  wobbleX = 0; wobbleT = 1;
+  tideRipple = 0; tideRippleT = 0;
+  phaseBanner = ''; phaseBannerT = 99;
+  pbAlert = false; pbAlertT = 99;
+  armTrail = [];
+  floats = [];
+  floatTimer = 0;
+  nextFloatIn = 1.0;
+  lastTs = null;
+  prevPhase = 1;
+
+  // particle pool
+  particles = Array.from({length:64}, () => ({active:false,x:0,y:0,vx:0,vy:0,r:0,life:0,maxLife:1,col:'#fff'}));
+
+  // caustic blobs
+  caustics = Array.from({length:4}, () => ({
+    x: Math.random() * W, y: Math.random() * H * 0.6,
+    r: 140 + Math.random() * 80,
+    a: Math.random() * Math.PI * 2,
+    spd: (0.008 + Math.random() * 0.012) * (Math.random()<0.5?1:-1),
+  }));
+
+  spawnFloat();
+}
+
+// ── FLOAT SPAWN ───────────────────────────────────────────────────────────────
+function floatRadius(p) {
+  const roll = Math.random();
+  if (p === 1) return 38;
+  if (p === 2) return roll < 0.2 ? 20 : 38;
+  if (p >= 3)  { if (roll<0.28) return 20; if (roll<0.62) return 28; return 38; }
+  return 38;
+}
+
+function spawnFloat() {
+  const p = getPhase(score);
+  const fromL = Math.random() < 0.5;
+  const r = floatRadius(p);
+
+  // y bounded above water level and above anchor
+  const minY = H * 0.08;
+  const maxY = Math.min(tideY - r - 20, H * 0.78);
+  const y = minY + Math.random() * Math.max(0, maxY - minY);
+
+  const spd = 55 + Math.random() * 35 + (p - 1) * 14;
+
+  // hazard types
+  const isJelly = p >= 3 && Math.random() < 0.1;
+  const isBuoy  = p >= 5 && Math.random() < 0.1;
+
+  const normalCols = [COL.coral, COL.yellow, COL.green];
+  const col = isJelly ? COL.magenta : isBuoy ? '#aa2222' : normalCols[Math.floor(Math.random()*3)];
+
+  floats.push({ x: fromL ? -r-5 : W+r+5, y, r, vx: fromL ? spd : -spd, isJelly, isBuoy, col, pulseT:0 });
+}
+
+// ── PARTICLES ─────────────────────────────────────────────────────────────────
+function emit(x, y, col, n, spdMul=1) {
+  let spawned = 0;
+  for (let i = 0; i < particles.length && spawned < n; i++) {
+    if (particles[i].active) continue;
+    const p = particles[i];
+    const ang = (Math.PI*2 * spawned / n) + Math.random()*0.4;
+    const spd = (70 + Math.random()*60) * spdMul;
+    p.active=true; p.x=x; p.y=y;
+    p.vx=Math.cos(ang)*spd; p.vy=Math.sin(ang)*spd - 20;
+    p.r=3+Math.random()*3; p.life=0;
+    p.maxLife=0.32+Math.random()*0.14; p.col=col;
+    spawned++;
+  }
+}
+
+// ── INPUT ─────────────────────────────────────────────────────────────────────
+function onTap(mx, my) {
+  if (gs === S.START) { gs = S.PLAY; initGame(); return; }
+  if (gs === S.OVER) {
+    if (!retryReady) return;
+    // share button area check
+    const shareY = H * 0.66 + 72;
+    if (retryReady && Math.abs(my - shareY) < 22 && Math.abs(mx - W/2) < 90) {
+      tryShare(); return;
+    }
+    gs = S.PLAY; initGame(); return;
+  }
+  if (gs === S.PLAY && !freeze && armState === 'rest') shoot();
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * (W / r.width);
+  const my = (e.clientY - r.top)  * (H / r.height);
+  onTap(mx, my);
+});
+document.addEventListener('keydown', e => {
+  if (e.code==='Space'||e.code==='Enter') { e.preventDefault(); onTap(W/2,H/2); }
+});
+
+function tryShare() {
+  if (navigator.share) {
+    navigator.share({ title:`I caught ${score} floats before the tide took me — Tidereach`, url: location.href });
+  }
+}
+
+// ── ARM SHOOT ────────────────────────────────────────────────────────────────
+function shoot() {
+  armState = 'extend'; armExtendT = 0; armHit = false; missActive = false;
+}
+
+function armTip(len) {
+  const a = armAngle + droopAngle;
+  return { x: W/2 + wobbleX + len*Math.cos(a), y: H/2 + len*Math.sin(a) };
+}
+
+// ── CATCH / MISS ─────────────────────────────────────────────────────────────
+function checkCatch() {
+  const tip = armTip(armMaxLen);
+  for (let i = floats.length-1; i >= 0; i--) {
+    const f = floats[i];
+    const dx = tip.x - f.x, dy = tip.y - f.y;
+    if (Math.sqrt(dx*dx+dy*dy) < f.r + 14) {
+      const caught = f;
+      floats.splice(i, 1);
+      processCatch(caught);
+      return true;
+    }
+  }
+  return false;
+}
+
+function processCatch(f) {
+  if (f.isJelly || f.isBuoy) {
+    emit(f.x, f.y, f.isJelly ? COL.magenta : '#cc2222', 8, 1.1);
+    loseShield();
+    return;
+  }
+  score++;
+  combo++;
+  shieldRegen++;
+  if (shieldRegen >= 15 && shields < 3) { shields++; shieldRegen = 0; }
+  tideY = Math.min(tideY + 12, H * 0.91);
+  tideRipple = 1; tideRippleT = 0;
+  emit(f.x, f.y, f.col, 8);
+  comboScale = 1.4; comboGlow = 1;
+  armHit = true;
+
+  // phase banner
+  const np = getPhase(score);
+  if (np !== prevPhase) {
+    const names = ['','SHALLOW TIDE','REEF ZONE','DEEP TIDE','STORM SURGE','THE ABYSS'];
+    phaseBanner = `Phase ${np}: ${names[np]}`; phaseBannerT = 0;
+    prevPhase = np;
+  }
+  // PB alert
+  if (hiScore > 5 && score >= hiScore - 10 && score < hiScore) {
+    pbAlert = true; pbAlertT = 0;
+  }
+}
+
+function onMiss() {
+  missActive = true;
+  loseShield();
+}
+
+function loseShield() {
+  shields--;
+  shieldFlash = 1;
+  if (shields <= 0) {
+    shields = 0;
+    triggerShieldBreak();
+  }
+}
+
+function triggerShieldBreak() {
+  shieldBreak = true; shieldBreakT = 0;
+  freeze = true; freezeT = 0;
+  desat = true; desatT = 0;
+  tideAccel = true; tideAccelT = 0;
+}
+
+// ── SURGE ─────────────────────────────────────────────────────────────────────
+const SURGE_EVERY = 20; // seconds
+
+// ── UPDATE ────────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (gs !== S.PLAY) return;
+
+  if (freeze) {
+    freezeT += dt;
+    if (freezeT >= 0.3) { freeze = false; }
+    return;
+  }
+
+  // desat fade
+  if (desat) { desatT += dt; if (desatT >= 1.2) desat = false; }
+
+  // tide accel window (after shield break)
+  if (tideAccel) { tideAccelT += dt; if (tideAccelT >= 5) tideAccel = false; }
+
+  // shield break crack progress
+  if (shieldBreak) shieldBreakT = Math.min(shieldBreakT + dt * 0.8, 1);
+
+  // surge warning cycle
+  surgeTimer += dt;
+  if (!surgeWarning && surgeTimer >= SURGE_EVERY) {
+    surgeWarning = true; surgeWarnT = 0; surgeTimer = 0;
+  }
+  if (surgeWarning) {
+    surgeWarnT += dt;
+    surgeFlash = (Math.sin(surgeWarnT * Math.PI * 5) * 0.5 + 0.5);
+    if (surgeWarnT >= 1.5) {
+      surgeWarning = false; surgeFlash = 0;
+      tideY -= 30; // surge hit
+      wobbleX = 2; wobbleT = 0;
+    }
+  }
+
+  // screen rumble
+  if (wobbleT < 0.5) {
+    wobbleT += dt;
+    wobbleX = Math.sin(wobbleT * Math.PI * 20) * 2 * (1 - wobbleT / 0.5);
+  } else { wobbleX = 0; }
+
+  // tide rise
+  const p = getPhase(score);
+  const speeds = [0, 0.3, 0.5, 0.68, 0.9, 1.3];
+  baseSpeed = speeds[p] * (tideAccel ? 1.5 : 1);
+  tideY -= baseSpeed * dt * 60 * (1/60);
+
+  // death check
+  if (tideY <= H / 2 + 14) { triggerDeath(); return; }
+
+  // arm rotation
+  const rps = getArmRPS(score);
+  armAngle += rps * Math.PI * 2 * dt;
+
+  // trail (combo ≥ 8)
+  if (combo >= 8) {
+    armTrail.unshift({ a: armAngle, len: armLen });
+    if (armTrail.length > 4) armTrail.pop();
+  } else { armTrail = []; }
+
+  // arm state
+  const EXT = 0.15, RET = 0.20;
+  if (armState === 'extend') {
+    armExtendT += dt;
+    const t = Math.min(armExtendT / EXT, 1);
+    armLen = armMaxLen * 0.52 + (armMaxLen - armMaxLen * 0.52) * t;
+    if (t >= 1) {
+      const caught = checkCatch();
+      if (!caught) onMiss();
+      armState = 'retract'; armRetractT = 0;
+    }
+  } else if (armState === 'retract') {
+    armRetractT += dt;
+    const t = Math.min(armRetractT / RET, 1);
+    armLen = armMaxLen * (1 - t) + armMaxLen * 0.52 * t;
+    if (missActive) droopAngle = Math.sin(t * Math.PI) * (15 * Math.PI / 180);
+    if (t >= 1) {
+      armState = 'rest'; armLen = armMaxLen * 0.52;
+      armHit = false; missActive = false; droopAngle = 0;
+    }
+  }
+
+  // UI decay
+  comboScale += (1 - comboScale) * Math.min(dt * 12, 1);
+  comboGlow  += (0 - comboGlow)  * Math.min(dt * 5, 1);
+  shieldFlash+= (0 - shieldFlash)* Math.min(dt * 6, 1);
+  if (tideRipple > 0) { tideRippleT += dt; tideRipple -= dt * 2.5; if (tideRipple<0) tideRipple=0; }
+  if (phaseBannerT < 3) phaseBannerT += dt;
+  if (pbAlertT < 3) pbAlertT += dt;
+
+  // floats
+  const maxF = getMaxFloats(p);
+  floatTimer += dt;
+  if (floatTimer >= nextFloatIn && floats.length < maxF) {
+    spawnFloat(); floatTimer = 0; nextFloatIn = getFloatInterval(p);
+  }
+  for (const f of floats) {
+    f.pulseT += dt;
+    f.x += f.vx * dt;
+    // current burst (phase 3+)
+    if (p >= 3 && Math.random() < 0.0008) f.vx *= 1.4;
+  }
+  floats = floats.filter(f => f.x > -120 && f.x < W + 120);
+
+  // particles
+  for (const p of particles) {
+    if (!p.active) continue;
+    p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160*dt;
+    if (p.life >= p.maxLife) p.active = false;
+  }
+
+  // caustics
+  for (const c of caustics) {
+    c.a += c.spd * dt;
+    c.x += Math.cos(c.a*0.3)*0.25; c.y += Math.sin(c.a*0.2)*0.18;
+    if (c.x < -c.r) c.x = W + c.r; if (c.x > W+c.r) c.x = -c.r;
+  }
+}
+
+// ── DEATH ─────────────────────────────────────────────────────────────────────
+function triggerDeath() {
+  gs = S.OVER;
+  persistScore(score);
+  deathT = 0; deathScoreDisplay = 0; retryReady = false;
+  setTimeout(() => { retryReady = true; }, 1900);
+}
+
+// ── DRAW ──────────────────────────────────────────────────────────────────────
+function draw(ts) {
+  ctx.clearRect(0, 0, W, H);
+
+  // background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#FEFAE0');
+  bg.addColorStop(1, '#B8EEF5');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // caustics
+  for (const c of caustics) {
+    const cg = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, c.r);
+    cg.addColorStop(0, 'rgba(255,215,90,0.10)');
+    cg.addColorStop(1, 'rgba(255,215,90,0)');
+    ctx.fillStyle = cg; ctx.beginPath(); ctx.arc(c.x,c.y,c.r,0,Math.PI*2); ctx.fill();
+  }
+
+  if (gs === S.START) { drawStart(); return; }
+
+  drawTide();
+
+  // arm trail
+  for (let i = 0; i < armTrail.length; i++) {
+    const tr = armTrail[i];
+    const al = 0.18 * (1 - i / armTrail.length);
+    const cx = W/2 + wobbleX, cy = H/2;
+    ctx.save(); ctx.globalAlpha = al;
+    ctx.strokeStyle = COL.coral; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + tr.len*Math.cos(tr.a + i*0.26), cy + tr.len*Math.sin(tr.a + i*0.26));
+    ctx.stroke(); ctx.restore();
+  }
+
+  drawArm();
+
+  for (const f of floats) drawFloat(f);
+
+  // particles
+  for (const p of particles) {
+    if (!p.active) continue;
+    const t = p.life / p.maxLife;
+    ctx.save(); ctx.globalAlpha = 1 - t;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r*(1-t*0.4), 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  drawAnchor();
+  if (shieldBreak) drawCracks();
+
+  drawHUD();
+
+  // surge border flash
+  if (surgeFlash > 0.01) {
+    ctx.save(); ctx.globalAlpha = surgeFlash * 0.38; ctx.fillStyle = '#cc0000';
+    ctx.fillRect(0,0,W,8); ctx.fillRect(0,H-8,W,8);
+    ctx.fillRect(0,0,8,H); ctx.fillRect(W-8,0,8,H);
+    ctx.restore();
+  }
+
+  // phase banner
+  if (phaseBannerT < 2.8 && phaseBanner) {
+    const f = phaseBannerT < 0.25 ? phaseBannerT/0.25 : (phaseBannerT > 2.3 ? (2.8-phaseBannerT)/0.5 : 1);
+    ctx.save(); ctx.globalAlpha = f;
+    ctx.textAlign = 'center'; ctx.font = 'bold 21px Arial';
+    ctx.fillStyle = COL.coral; ctx.fillText(phaseBanner, W/2, H*0.22);
+    ctx.restore();
+  }
+
+  // desat overlay
+  if (desat) {
+    const a = Math.max(0, (1 - desatT/1.2)) * 0.42;
+    ctx.save(); ctx.globalAlpha = a; ctx.fillStyle = '#aaa'; ctx.fillRect(0,0,W,H); ctx.restore();
+  }
+
+  if (gs === S.OVER) drawGameOver(ts);
+}
+
+// ── DRAW START ────────────────────────────────────────────────────────────────
+function drawStart() {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COL.coral;
+  ctx.font = 'bold 52px Arial'; ctx.fillText('TIDEREACH', W/2, H*0.34);
+  ctx.font = '19px Arial'; ctx.fillStyle = '#555';
+  ctx.fillText('Tap to shoot the coral arm.', W/2, H*0.44);
+  ctx.fillText('Catch floats. Hold back the tide.', W/2, H*0.50);
+  ctx.font = '15px Arial'; ctx.fillStyle = '#888';
+  ctx.fillText(`Best: ${hiScore}`, W/2, H*0.59);
+  const pulse = 0.75 + 0.25 * Math.sin(Date.now()/380);
+  ctx.save(); ctx.globalAlpha = pulse;
+  ctx.fillStyle = COL.green; ctx.font = 'bold 24px Arial';
+  ctx.fillText('TAP TO START', W/2, H*0.71);
+  ctx.restore();
+}
+
+// ── DRAW TIDE ─────────────────────────────────────────────────────────────────
+function drawTide() {
+  const PTS = 8;
+  const y0 = tideY;
+  const now = Date.now();
+  ctx.save();
+  const wg = ctx.createLinearGradient(0, y0, 0, H);
+  wg.addColorStop(0, 'rgba(17,138,178,0.84)');
+  wg.addColorStop(1, 'rgba(2,55,95,0.96)');
+  ctx.fillStyle = wg;
+  ctx.beginPath();
+  for (let i = 0; i <= PTS; i++) {
+    const x = (W / PTS) * i;
+    const ramp = tideRipple * 7;
+    const y = y0
+      + Math.sin(i/PTS*Math.PI*2 + now/620) * 3
+      + Math.sin(i/PTS*Math.PI*4 + now/390) * ramp;
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+
+  // foam crests during surge warning
+  if (surgeWarning && surgeWarnT > 0.6) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 2.5;
+    for (let j = 0; j < 4; j++) {
+      const ox = ((W/4)*j + now/55) % W;
+      ctx.beginPath(); ctx.arc(ox, y0, 14, Math.PI, 0); ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// ── DRAW ARM ─────────────────────────────────────────────────────────────────
+function drawArm() {
+  const cx = W/2 + wobbleX, cy = H/2;
+  const ang = armAngle + droopAngle;
+  const tip = { x: cx + armLen*Math.cos(ang), y: cy + armLen*Math.sin(ang) };
+  const comboT = Math.min(combo/8, 1);
+  const hue = 20 + comboT*18;
+  let col = `hsl(${hue},${30+comboT*55}%,${55+comboT*10}%)`;
+  if (armHit) col = '#ffffff';
+  if (missActive && armState === 'retract') col = 'hsl(210,18%,62%)';
+
+  ctx.save();
+  ctx.strokeStyle = col; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  ctx.shadowColor = armHit ? COL.coral : col;
+  ctx.shadowBlur = armHit ? 22 : comboT * 14;
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(tip.x, tip.y); ctx.stroke();
+  // tip circle
+  ctx.fillStyle = col; ctx.shadowBlur = armHit ? 16 : 0;
+  ctx.beginPath(); ctx.arc(tip.x, tip.y, 8, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+// ── DRAW ANCHOR ───────────────────────────────────────────────────────────────
+function drawAnchor() {
+  const cx = W/2 + wobbleX, cy = H/2;
+  ctx.save();
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.arc(cx, cy, 13, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = COL.coral;
+  ctx.beginPath(); ctx.arc(cx, cy, 8, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawCracks() {
+  const cx = W/2 + wobbleX, cy = H/2;
+  ctx.save(); ctx.strokeStyle = '#222'; ctx.lineWidth = 1.8;
+  for (let i = 0; i < 6; i++) {
+    const a = i/6 * Math.PI*2 + Math.PI/12;
+    ctx.beginPath();
+    ctx.moveTo(cx + 8*Math.cos(a), cy + 8*Math.sin(a));
+    ctx.lineTo(cx + (18 + shieldBreakT*18)*Math.cos(a), cy + (18 + shieldBreakT*18)*Math.sin(a));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ── DRAW FLOAT ────────────────────────────────────────────────────────────────
+function drawFloat(f) {
+  const pulse = 1 + (f.isJelly ? Math.sin(f.pulseT*4.2)*0.13 : 0);
+  ctx.save();
+  ctx.fillStyle = f.col; ctx.shadowColor = f.col;
+  ctx.shadowBlur = f.isJelly ? 18 : 10;
+  ctx.beginPath(); ctx.arc(f.x, f.y, f.r*pulse, 0, Math.PI*2); ctx.fill();
+  // highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.28)';
+  ctx.shadowBlur = 0;
+  ctx.beginPath(); ctx.arc(f.x-f.r*0.22, f.y-f.r*0.22, f.r*0.36*pulse, 0, Math.PI*2); ctx.fill();
+  // buoy spikes indicator
+  if (f.isBuoy) {
+    ctx.strokeStyle = '#ff4444'; ctx.lineWidth = 2;
+    for (let i=0;i<6;i++) {
+      const a = i/6*Math.PI*2;
+      ctx.beginPath();
+      ctx.moveTo(f.x+f.r*Math.cos(a), f.y+f.r*Math.sin(a));
+      ctx.lineTo(f.x+(f.r+8)*Math.cos(a), f.y+(f.r+8)*Math.sin(a));
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// ── HUD ───────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  const now = Date.now();
+  ctx.save();
+
+  // shields (top-left)
+  for (let i = 0; i < 3; i++) {
+    const sx = 14 + i*28, sy = 14;
+    const active = i < shields;
+    let col = active ? COL.green : '#ccc';
+    if (!active && i === shields && shieldFlash > 0.05)
+      col = `rgba(239,71,111,${shieldFlash})`;
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(sx+11,sy); ctx.lineTo(sx+22,sy+10);
+    ctx.lineTo(sx+11,sy+22); ctx.lineTo(sx,sy+10);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // score (top center)
+  ctx.textAlign = 'center';
+  const pbNear = pbAlert && pbAlertT < 3;
+  if (pbNear) { ctx.shadowColor = COL.yellow; ctx.shadowBlur = 14+Math.sin(now/180)*7; }
+  ctx.font = `bold ${Math.round(38 * comboScale)}px Arial`;
+  ctx.fillStyle = '#222'; ctx.fillText(score, W/2, 52);
+  ctx.shadowBlur = 0;
+
+  ctx.font = '13px Arial'; ctx.fillStyle = '#888';
+  ctx.fillText(`Best: ${hiScore}`, W/2, 69);
+
+  if (pbNear) {
+    ctx.font = 'bold 12px Arial'; ctx.fillStyle = COL.yellow;
+    const pbPulse = 0.7+0.3*Math.sin(now/160);
+    ctx.save(); ctx.globalAlpha = pbPulse;
+    ctx.fillText('▲ PB INCOMING', W/2, 85);
+    ctx.restore();
+  }
+
+  // combo (top right)
+  if (combo >= 2) {
+    const comboT = Math.min(combo/8,1);
+    ctx.textAlign = 'right';
+    ctx.font = `bold 20px Arial`;
+    ctx.fillStyle = `hsl(${20+comboT*20},90%,50%)`;
+    if (comboGlow > 0.1) { ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = comboGlow*18; }
+    ctx.fillText(`×${combo}`, W-14, 52);
+    ctx.shadowBlur = 0;
+  }
+
+  ctx.restore();
+}
+
+// ── GAME OVER ─────────────────────────────────────────────────────────────────
+function drawGameOver(ts) {
+  deathT += 1/60;
+
+  const fade = Math.min(deathT/0.45, 1);
+  ctx.save(); ctx.globalAlpha = fade*0.58; ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H); ctx.restore();
+  if (deathT < 0.35) return;
+
+  ctx.save(); ctx.textAlign='center';
+
+  ctx.fillStyle='#fff'; ctx.font='bold 30px Arial';
+  ctx.fillText('TIDE WINS', W/2, H*0.34);
+
+  // score roll-up
+  const rollT = Math.min((deathT-0.35)/0.8, 1);
+  deathScoreDisplay = Math.round(score * rollT);
+  ctx.font='bold 68px Arial'; ctx.fillStyle=COL.yellow;
+  ctx.fillText(deathScoreDisplay, W/2, H*0.47);
+
+  ctx.font='17px Arial'; ctx.fillStyle='#ccc';
+  ctx.fillText(`Best: ${hiScore}`, W/2, H*0.55);
+
+  if (retryReady) {
+    const pulse = 0.82+0.18*Math.sin(Date.now()/280);
+    const bw=190,bh=58,bx=W/2-95,by=H*0.60;
+    ctx.save(); ctx.globalAlpha=pulse;
+    ctx.fillStyle=COL.coral;
+    rrect(bx,by,bw,bh,29); ctx.fill();
+    ctx.fillStyle='#fff'; ctx.font='bold 23px Arial';
+    ctx.fillText('RETRY', W/2, by+38);
+    ctx.restore();
+
+    // share (smaller, secondary)
+    const showShare = score > sessionMedian;
+    if (showShare) {
+      ctx.fillStyle='rgba(200,200,200,0.85)'; ctx.font='14px Arial';
+      ctx.fillText('Share Score ↗', W/2, H*0.66+72);
+    }
+  }
+  ctx.restore();
+}
+
+function rrect(x,y,w,h,r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath();
+}
+
+// ── LOOP ──────────────────────────────────────────────────────────────────────
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = lastTs ? Math.min((ts - lastTs)/1000, 0.05) : 0.016;
+  lastTs = ts;
+  update(dt);
+  draw(ts);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
